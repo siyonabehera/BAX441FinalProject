@@ -26,7 +26,7 @@ set.seed(441)
 
 
 ```{r import-data}
-airbnb_raw <- read_csv("listings.csv.gz",
+airbnb_raw <- read_csv("listings (1).csv.gz",
                        show_col_types = FALSE)
 
 dim(airbnb_raw)
@@ -288,14 +288,118 @@ quantile(
 )
 ```
 
+```{r train-test-split}
+set.seed(441)
 
+unique_hosts <- unique(airbnb_model$host_id)
 
-## Including Plots
+train_hosts <- sample(
+  unique_hosts,
+  size = floor(0.8 * length(unique_hosts))
+)
 
-You can also embed plots, for example:
+train_data <- airbnb_model %>%
+  filter(host_id %in% train_hosts) %>%
+  droplevels()
 
-```{r pressure, echo=FALSE}
-plot(pressure)
+test_data <- airbnb_model %>%
+  filter(!host_id %in% train_hosts) %>%
+  droplevels()
+
+cat("Training observations:", nrow(train_data), "\n")
+cat("Testing observations:", nrow(test_data), "\n")
+
+cat("Training percentage:",
+    round(nrow(train_data) /
+            nrow(airbnb_model) * 100, 2), "%\n")
+
+# Verify no overlapping hosts
+length(intersect(
+  train_data$host_id,
+  test_data$host_id
+))
 ```
 
-Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+```{r factor-level-check}
+categorical_vars <- c(
+  "room_type",
+  "neighbourhood_cleansed",
+  "host_is_superhost",
+  "shared_bathroom",
+  "has_rating"
+)
+
+for (v in categorical_vars) {
+  cat("\nVariable:", v, "\n")
+
+  print(setdiff(
+    unique(as.character(test_data[[v]])),
+    unique(as.character(train_data[[v]]))
+  ))
+}
+```
+
+```{r baseline-model}
+baseline_model <- lm(
+  price ~ accommodates +
+    bedrooms +
+    beds +
+    bathroom_count +
+    shared_bathroom +
+    room_type +
+    neighbourhood_cleansed +
+    host_is_superhost +
+    has_rating +
+    number_of_reviews +
+    minimum_nights,
+  data = train_data
+)
+
+summary(baseline_model)
+```
+
+```{r baseline-performance}
+cat("Training R-squared:",
+    summary(baseline_model)$r.squared, "\n")
+
+cat("Adjusted R-squared:",
+    summary(baseline_model)$adj.r.squared, "\n")
+
+cat("Training RMSE:",
+    sqrt(mean(residuals(baseline_model)^2)), "\n")
+
+# Check for perfect multicollinearity
+alias(baseline_model)
+```
+
+```{r log-price-model}
+log_model <- lm(
+  log_price ~ accommodates +
+    bedrooms +
+    beds +
+    bathroom_count +
+    shared_bathroom +
+    room_type +
+    neighbourhood_cleansed +
+    host_is_superhost +
+    has_rating +
+    number_of_reviews +
+    minimum_nights,
+  data = train_data
+)
+
+summary(log_model)
+```
+
+```{r preliminary-residual-comparison}
+par(mfrow = c(1, 2))
+
+plot(baseline_model, which = 1,
+     main = "Original Price Model")
+
+plot(log_model, which = 1,
+     main = "Log Price Model")
+
+par(mfrow = c(1, 1))
+```
