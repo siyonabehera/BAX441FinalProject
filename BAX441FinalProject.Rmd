@@ -14,9 +14,281 @@ This is an R Markdown document. Markdown is a simple formatting syntax for autho
 
 When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
 
-```{r cars}
-summary(cars)
+```{r setup, message = FALSE, warning=FALSE}
+library(tidyverse)
+library(car)
+library(lmtest)
+library(sandwich)
+library(corrplot)
+library(knitr)
+set.seed(441)
 ```
+
+
+```{r import-data}
+airbnb_raw <- read_csv("listings.csv.gz",
+                       show_col_types = FALSE)
+
+dim(airbnb_raw)
+
+problems(airbnb_raw) %>%
+  count(col, expected, sort = TRUE)
+```
+
+```{r inspect-data}
+# Dataset dimensions
+cat("Number of listings:", nrow(airbnb_raw), "\n")
+cat("Number of variables:", ncol(airbnb_raw), "\n")
+
+# Column names
+names(airbnb_raw)
+
+# Data types and sample values
+glimpse(airbnb_raw)
+
+# Duplicate listing IDs
+sum(duplicated(airbnb_raw$id))
+```
+
+
+```{r candidate-variables}
+candidate_vars <- c(
+  "price",
+  "accommodates",
+  "bedrooms",
+  "beds",
+  "bathrooms",
+  "bathrooms_text",
+  "room_type",
+  "property_type",
+  "neighbourhood_cleansed",
+  "host_is_superhost",
+  "review_scores_rating",
+  "number_of_reviews",
+  "minimum_nights",
+  "instant_bookable"
+)
+
+# Check which variables exist
+intersect(candidate_vars, names(airbnb_raw))
+
+# Check for unavailable variables
+setdiff(candidate_vars, names(airbnb_raw))
+
+# Missing-value summary
+missing_summary <- airbnb_raw %>%
+  select(any_of(candidate_vars)) %>%
+  summarise(across(everything(), ~sum(is.na(.)))) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "missing_count"
+  ) %>%
+  mutate(
+    missing_pct = round(
+      missing_count / nrow(airbnb_raw) * 100, 2
+    )
+  ) %>%
+  arrange(desc(missing_pct))
+
+print(missing_summary, n = Inf)
+```
+
+```{r final-data-checks}
+# Identify column with parsing issues
+names(airbnb_raw)[84]
+
+# Display all missing-value results
+print(as.data.frame(missing_summary))
+
+# Check duplicate listing IDs
+sum(duplicated(airbnb_raw$id))
+
+# Inspect price format
+head(airbnb_raw$price, 15)
+
+# Inspect bathroom descriptions
+airbnb_raw %>%
+  count(bathrooms_text, sort = TRUE) %>%
+  head(20)
+
+# Inspect categorical predictors
+table(airbnb_raw$room_type, useNA = "ifany")
+table(airbnb_raw$property_type, useNA = "ifany")
+table(airbnb_raw$neighbourhood_cleansed, useNA = "ifany")
+table(airbnb_raw$host_is_superhost, useNA = "ifany")
+
+# Check whether missing ratings correspond to no reviews
+airbnb_raw %>%
+  group_by(missing_rating = is.na(review_scores_rating)) %>%
+  summarise(
+    listings = n(),
+    zero_reviews = sum(number_of_reviews == 0, na.rm = TRUE),
+    median_reviews = median(number_of_reviews, na.rm = TRUE)
+  )
+```
+
+```{r initial-data-cleaning}
+airbnb_clean <- airbnb_raw %>%
+  select(
+    id,
+    host_id,
+    price,
+    accommodates,
+    bedrooms,
+    beds,
+    bathrooms_text,
+    room_type,
+    property_type,
+    neighbourhood_cleansed,
+    host_is_superhost,
+    review_scores_rating,
+    number_of_reviews,
+    minimum_nights
+  ) %>%
+  mutate(
+    price = parse_number(as.character(price))
+  ) %>%
+  filter(
+    !is.na(price),
+    is.finite(price),
+    price > 0
+  )
+
+# Compare dataset size before and after cleaning
+cat("Original listings:", nrow(airbnb_raw), "\n")
+cat("Remaining listings:", nrow(airbnb_clean), "\n")
+cat("Removed listings:",
+    nrow(airbnb_raw) - nrow(airbnb_clean), "\n")
+
+# Inspect price distribution
+summary(airbnb_clean$price)
+
+# Check remaining missing values
+colSums(is.na(airbnb_clean))
+```
+
+```{r bathroom-cleaning}
+airbnb_clean <- airbnb_clean %>%
+  mutate(
+    bathroom_count = case_when(
+      is.na(bathrooms_text) ~ NA_real_,
+      str_detect(
+        str_to_lower(bathrooms_text), "half"
+      ) & !str_detect(bathrooms_text, "[0-9]") ~ 0.5,
+      TRUE ~ as.numeric(
+        str_extract(bathrooms_text, "[0-9]+\\.?[0-9]*")
+      )
+    ),
+    
+    shared_bathroom = case_when(
+      is.na(bathrooms_text) ~ NA_character_,
+      str_detect(
+        str_to_lower(bathrooms_text), "shared"
+      ) ~ "Yes",
+      TRUE ~ "No"
+    )
+  )
+
+# Verify bathroom conversion
+airbnb_clean %>%
+  count(bathrooms_text, bathroom_count,
+        shared_bathroom, sort = TRUE) %>%
+  print(n = 40)
+```
+
+```{r feature-engineering}
+airbnb_clean <- airbnb_clean %>%
+  mutate(
+    has_rating = factor(
+      if_else(
+        is.na(review_scores_rating), "No", "Yes"
+      ),
+      levels = c("No", "Yes")
+    ),
+
+    room_type = factor(room_type),
+    property_type = factor(property_type),
+    neighbourhood_cleansed = factor(neighbourhood_cleansed),
+    host_is_superhost = factor(host_is_superhost),
+    shared_bathroom = factor(shared_bathroom),
+
+    log_price = log(price)
+  )
+
+table(airbnb_clean$has_rating)
+summary(airbnb_clean$bathroom_count)
+```
+
+```{r final-data-cleaning}
+airbnb_model <- airbnb_clean %>%
+  select(
+    id,
+    host_id,
+    price,
+    log_price,
+    accommodates,
+    bedrooms,
+    beds,
+    bathroom_count,
+    shared_bathroom,
+    room_type,
+    neighbourhood_cleansed,
+    host_is_superhost,
+    has_rating,
+    number_of_reviews,
+    minimum_nights
+  ) %>%
+  drop_na() %>%
+  droplevels()
+
+# Final sample size
+cat("Original dataset:", nrow(airbnb_raw), "\n")
+cat("After price cleaning:", nrow(airbnb_clean), "\n")
+cat("Final modeling dataset:", nrow(airbnb_model), "\n")
+
+cat("Total observations removed:",
+    nrow(airbnb_raw) - nrow(airbnb_model), "\n")
+
+cat("Percentage retained:",
+    round(nrow(airbnb_model) /
+            nrow(airbnb_raw) * 100, 2), "%\n")
+
+# Confirm no missing values
+colSums(is.na(airbnb_model))
+
+# Check duplicate listing IDs
+sum(duplicated(airbnb_model$id))
+
+# Identify the column with parsing warnings
+names(airbnb_raw)[84]
+```
+
+```{r outlier-investigation}
+# Most expensive listings
+airbnb_clean %>%
+  select(
+    id,
+    price,
+    room_type,
+    property_type,
+    neighbourhood_cleansed,
+    accommodates,
+    bedrooms,
+    bathroom_count
+  ) %>%
+  arrange(desc(price)) %>%
+  head(10)
+
+# Price percentiles
+quantile(
+  airbnb_clean$price,
+  probs = c(0, 0.25, 0.50, 0.75,
+            0.90, 0.95, 0.99, 1)
+)
+```
+
+
 
 ## Including Plots
 
