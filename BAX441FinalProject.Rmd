@@ -392,7 +392,7 @@ log_model <- lm(
 summary(log_model)
 ```
 
-```{r preliminary-residual-comparison}
+```{r preliminary-residugetal-comparison}
 par(mfrow = c(1, 2))
 
 plot(baseline_model, which = 1,
@@ -403,3 +403,251 @@ plot(log_model, which = 1,
 
 par(mfrow = c(1, 1))
 ```
+
+# Regression Diagnostics
+
+Before selecting a final regression model, we assess the underlying regression assumptions and investigate potential issues that may affect the reliability of our coefficient estimates and statistical inference.
+
+## Multicollinearity
+
+Multicollinearity is assessed using a correlation matrix for numerical predictors and the Variance Inflation Factor (VIF). Particular attention is given to property size variables, as larger properties may accommodate more guests and contain more bedrooms, beds, and bathrooms.
+
+
+```{r predictor-correlation}
+size_variables <- train_data %>%
+  select(accommodates, bedrooms, beds, bathroom_count)
+
+correlation_matrix <- cor(size_variables)
+
+round(correlation_matrix, 3)
+```
+
+
+```{r multicollinearity-vif}
+library(car)
+
+vif_results <- vif(log_model)
+
+vif_results
+```
+
+
+### Multicollinearity Findings
+
+The correlation matrix indicates strong positive relationships among property size variables. The strongest correlation is between bedrooms and beds (0.892), suggesting that these predictors may contain overlapping information.
+
+The VIF results confirm moderate multicollinearity for beds (6.590) and bedrooms (5.653), both exceeding the commonly used threshold of 5. Accommodates and bathroom count have lower VIF values of 3.525 and 2.756, respectively. The remaining predictors do not exhibit substantial multicollinearity concerns.
+
+Since beds has the highest VIF and is statistically insignificant in the preliminary log-price regression model, a reduced model excluding beds will be evaluated during model refinement.
+
+
+## Heteroscedasticity
+
+The Breusch-Pagan test is used to assess whether the regression models satisfy the constant error variance assumption.
+
+- Null hypothesis: The error variance is constant (homoscedasticity).
+- Alternative hypothesis: The error variance is not constant (heteroscedasticity).
+
+A significance level of 0.05 is used to evaluate the test results.
+
+
+
+```{r breusch-pagan-test}
+library(lmtest)
+
+# Original price model
+cat("Breusch-Pagan Test: Original Price Model\n")
+bptest(baseline_model)
+
+# Log-transformed price model
+cat("\nBreusch-Pagan Test: Log Price Model\n")
+bptest(log_model)
+```
+
+
+## Residual Diagnostics
+
+Residual plots are examined to assess linearity, constant error variance, and the approximate normality of residuals in the log-price regression model.
+
+
+```{r log-model-diagnostics, fig.width=10, fig.height=8}
+par(mfrow = c(2, 2))
+
+plot(log_model, which = 1)
+plot(log_model, which = 2)
+plot(log_model, which = 3)
+
+par(mfrow = c(1, 1))
+```
+
+
+### Heteroscedasticity Findings
+
+The Breusch-Pagan test for the original price model produced a p-value of 0.9851. Therefore, we fail to reject the null hypothesis of constant error variance.
+
+However, the log-price model produced a p-value below 0.05, indicating statistically significant heteroscedasticity. Although the log transformation improved the preliminary residual patterns, it did not eliminate nonconstant error variance.
+
+Robust standard errors will be considered to improve the reliability of statistical inference for the log-price model.
+
+
+
+### Residual Diagnostic Findings
+
+The residuals versus fitted plot shows that most residuals are centered around zero, although slight curvature and several large positive residuals remain.
+
+The normal Q-Q plot indicates that residuals approximately follow a normal distribution in the central region but deviate substantially in the upper tail.
+
+The scale-location plot suggests nonconstant residual variance, supporting the findings of the Breusch-Pagan test.
+
+Overall, the log-price model provides a promising starting point, but some regression assumption violations remain and should be considered when interpreting the results.
+
+
+
+## Independence of Observations
+
+The dataset consists of cross-sectional Airbnb listings rather than sequential time-series observations. Therefore, conventional time-series autocorrelation tests are not applied.
+
+Multiple listings may belong to the same host, creating potential dependence among observations. To prevent data leakage, the training and testing datasets were separated at the host level.
+
+Potential within-host dependence remains a limitation of the regression analysis.
+
+
+
+## Robust Standard Errors
+
+Since the Breusch-Pagan test identified heteroscedasticity in the log-price model, heteroscedasticity-consistent standard errors are calculated using the HC3 estimator to improve statistical inference.
+
+
+
+```{r robust-standard-errors}
+library(lmtest)
+library(sandwich)
+
+# Original coefficient estimates
+cat("Conventional Standard Errors:\n")
+coeftest(log_model)
+
+# Heteroscedasticity-consistent standard errors
+cat("\nRobust Standard Errors:\n")
+robust_results <- coeftest(
+  log_model,
+  vcov. = vcovHC(log_model, type = "HC3")
+)
+
+robust_results
+```
+
+
+
+## Model Refinement
+
+Based on the correlation matrix and VIF results, a reduced log-price model excluding the beds variable is evaluated. Beds exhibited the highest VIF and a strong correlation with bedrooms, suggesting redundant information.
+
+The reduced model is compared with the original log-price model to assess whether multicollinearity can be reduced without substantially compromising model fit.
+
+
+
+```{r reduced-log-model}
+# Remove beds from the original log-price model
+reduced_log_model <- update(
+  log_model,
+  . ~ . - beds
+)
+
+# Reduced model summary
+summary(reduced_log_model)
+
+# Reassess multicollinearity
+vif(reduced_log_model)
+```
+
+
+
+```{r compare-log-models}
+model_comparison <- data.frame(
+  Model = c("Full Log Model", "Reduced Log Model"),
+  R_Squared = c(
+    summary(log_model)$r.squared,
+    summary(reduced_log_model)$r.squared
+  ),
+  Adjusted_R_Squared = c(
+    summary(log_model)$adj.r.squared,
+    summary(reduced_log_model)$adj.r.squared
+  ),
+  AIC = c(
+    AIC(log_model),
+    AIC(reduced_log_model)
+  ),
+  BIC = c(
+    BIC(log_model),
+    BIC(reduced_log_model)
+  )
+)
+
+model_comparison
+```
+
+
+
+### Robust Standard Error Findings
+
+After applying HC3 robust standard errors, the majority of the important predictors remained statistically significant, including guest capacity, bathroom count, shared bathroom status, private and shared room types, number of reviews, and minimum nights.
+
+Bedrooms and beds remained statistically insignificant, with robust p-values of 0.8013 and 0.9440, respectively. Hotel room type became statistically significant after the adjustment.
+
+These results demonstrate the importance of accounting for heteroscedasticity when conducting statistical inference. Robust standard errors adjust the estimated uncertainty without changing regression coefficients or predicted values.
+
+
+
+
+### Model Refinement Findings
+
+Removing the beds variable substantially reduced multicollinearity. The VIF for bedrooms decreased from 5.653 to 2.409, while the VIF for accommodates decreased from 3.525 to 2.957.
+
+Despite removing a predictor, the model maintained virtually identical explanatory power, with an R-squared of approximately 0.6569. Adjusted R-squared increased from 0.6516 to 0.6518, while AIC decreased from 2651.747 to 2649.759 and BIC decreased from 2844.079 to 2836.434.
+
+These results suggest that beds provides limited additional explanatory information after controlling for the remaining property characteristics.
+
+The reduced log-price model is therefore retained as a preferred candidate for subsequent validation because it achieves comparable model fit with fewer predictors and lower multicollinearity.
+
+
+
+## Reduced Model Diagnostics
+
+The Breusch-Pagan test is repeated for the reduced log-price model to reassess the constant variance assumption. HC3 robust standard errors are also calculated to evaluate coefficient significance under potential heteroscedasticity.
+
+
+
+
+```{r reduced-model-diagnostics}
+# Reassess heteroscedasticity
+bptest(reduced_log_model)
+
+# Calculate robust standard errors
+reduced_robust_results <- coeftest(
+  reduced_log_model,
+  vcov. = vcovHC(reduced_log_model, type = "HC3")
+)
+
+reduced_robust_results
+
+bptest(reduced_log_model)
+
+head(reduced_robust_results, 8)
+```
+
+
+
+
+### Reduced Model Findings
+
+The reduced log-price model maintains comparable explanatory power while substantially reducing multicollinearity among property size predictors.
+
+The Breusch-Pagan test produced a test statistic of 233.81 and a p-value below 2.2e-16, confirming that heteroscedasticity remains. Therefore, HC3 robust standard errors are retained for statistical inference.
+
+After applying robust standard errors, guest capacity, bathroom count, shared bathroom status, room type, number of reviews, minimum nights, and several neighborhood indicators remained statistically significant. Bedrooms, superhost status, and rating availability remained statistically insignificant.
+
+The reduced model is retained as a preferred candidate due to its simplicity, lower multicollinearity, and comparable model fit. Final model selection will depend on cross-validation and predictive performance on the original dollar scale.
+
+Potential within-host dependence remains a limitation because HC3 standard errors do not account for correlated errors among listings belonging to the same host.
+
