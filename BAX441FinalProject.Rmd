@@ -651,3 +651,393 @@ The reduced model is retained as a preferred candidate due to its simplicity, lo
 
 Potential within-host dependence remains a limitation because HC3 standard errors do not account for correlated errors among listings belonging to the same host.
 
+
+
+## Outlier Sensitivity Analysis
+
+To assess whether extreme listing prices substantially
+affect the regression results, we estimate the reduced
+log-price model after excluding listings above the
+99th percentile of training-set prices.
+
+```{r outlier-sensitivity}
+
+price_cutoff <- quantile(train_data$price, 0.99)
+
+sensitivity_data <- train_data %>%
+  filter(price <= price_cutoff)
+
+sensitivity_model <- lm(
+  formula(reduced_log_model),
+  data = sensitivity_data
+)
+
+cat("99th percentile price:", price_cutoff, "\n")
+cat("Original observations:", nrow(train_data), "\n")
+cat("Remaining observations:", nrow(sensitivity_data), "\n")
+cat("Excluded observations:",
+    nrow(train_data) - nrow(sensitivity_data), "\n")
+
+sensitivity_comparison <- data.frame(
+  Variable = names(coef(reduced_log_model)),
+  Original = unname(coef(reduced_log_model)),
+  Sensitivity = unname(
+    coef(sensitivity_model)[names(coef(reduced_log_model))]
+  )
+)
+
+sensitivity_comparison$Difference <-
+  sensitivity_comparison$Sensitivity -
+  sensitivity_comparison$Original
+
+sensitivity_comparison
+
+```
+
+
+
+### Outlier Sensitivity Findings
+
+The 99th percentile of training-set listing prices was $1,580. Excluding the 18 listings above this threshold reduced the training dataset from 2,115 to 2,097 observations.
+
+The estimated coefficients for major property characteristics, including guest capacity, bathroom count, shared bathroom status, and room type, remained relatively consistent in direction and magnitude.
+
+These findings suggest that the primary property-related pricing relationships are reasonably robust to extreme listing prices. Therefore, the original training dataset is retained to preserve legitimate variation in Airbnb listing prices.
+
+
+
+## Cross-Validation and Model Selection
+
+Five-fold cross-validation is conducted on the training dataset, grouping observations by host ID to prevent listings from the same host from appearing in both training and validation folds.
+
+Model performance is evaluated using Root Mean Squared Error (RMSE) and Mean Absolute Error (MAE) on the original dollar scale. A smearing correction estimated from each fold's training residuals is applied when converting log-price predictions back to dollars.
+
+```{r host-cross-validation}
+
+set.seed(123)
+
+unique_hosts <- unique(train_data$host_id)
+
+host_folds <- data.frame(
+  host_id = unique_hosts,
+  fold = sample(
+    rep(1:5, length.out = length(unique_hosts))
+  )
+)
+
+cv_data <- train_data %>%
+  left_join(host_folds, by = "host_id")
+
+model_formulas <- list(
+  "Original Price Model" = formula(baseline_model),
+  "Full Log Model" = formula(log_model),
+  "Reduced Log Model" = formula(reduced_log_model)
+)
+
+cv_results <- data.frame()
+
+for (model_name in names(model_formulas)) {
+
+  for (k in 1:5) {
+
+    fold_train <- cv_data %>%
+      filter(fold != k)
+
+    fold_valid <- cv_data %>%
+      filter(fold == k)
+
+    fold_model <- lm(
+      model_formulas[[model_name]],
+      data = fold_train
+    )
+    
+    # Identify validation observations with unseen factor levels
+valid_rows <- rep(TRUE, nrow(fold_valid))
+
+for (variable in names(fold_model$xlevels)) {
+
+  valid_rows <- valid_rows &
+    as.character(fold_valid[[variable]]) %in%
+    fold_model$xlevels[[variable]]
+}
+
+cat("Model:", model_name,
+    "| Fold:", k,
+    "| Unseen-level observations excluded:",
+    sum(!valid_rows), "\n")
+
+fold_valid <- fold_valid[valid_rows, , drop = FALSE]
+    predictions <- predict(
+      fold_model,
+      newdata = fold_valid
+    )
+
+    if (model_name != "Original Price Model") {
+
+      smearing_factor <- mean(
+        exp(residuals(fold_model))
+      )
+
+      predictions <- exp(predictions) *
+        smearing_factor
+    }
+
+    actual <- fold_valid$price
+
+    cv_results <- rbind(
+      cv_results,
+      data.frame(
+        Model = model_name,
+        Fold = k,
+        RMSE = sqrt(mean((actual - predictions)^2)),
+        MAE = mean(abs(actual - predictions))
+      )
+    )
+  }
+}
+
+cv_summary <- cv_results %>%
+  group_by(Model) %>%
+  summarise(
+    Mean_RMSE = mean(RMSE),
+    Mean_MAE = mean(MAE),
+    SD_RMSE = sd(RMSE),
+    .groups = "drop"
+  ) %>%
+  arrange(Mean_RMSE)
+
+cv_summary
+
+```
+
+
+## Final Model Evaluation
+
+The selected reduced log-price model is evaluated on the held-out test dataset to assess its predictive performance on previously unseen hosts.
+
+```{r final-model-evaluation}
+
+final_model <- reduced_log_model
+
+# Smearing correction using training residuals only
+final_smearing_factor <- mean(
+  exp(residuals(final_model))
+)
+
+# Generate test predictions
+test_log_predictions <- predict(
+  final_model,
+  newdata = test_data
+)
+
+# Convert predictions to dollars
+test_predictions <- exp(test_log_predictions) *
+  final_smearing_factor
+
+actual_prices <- test_data$price
+
+# Calculate performance metrics
+test_rmse <- sqrt(
+  mean((actual_prices - test_predictions)^2)
+)
+
+test_mae <- mean(
+  abs(actual_prices - test_predictions)
+)
+
+test_mape <- mean(
+  abs((actual_prices - test_predictions) /
+        actual_prices)
+) * 100
+
+test_r_squared <- 1 -
+  sum((actual_prices - test_predictions)^2) /
+  sum((actual_prices - mean(actual_prices))^2)
+
+final_test_results <- data.frame(
+  Test_Observations = nrow(test_data),
+  RMSE = test_rmse,
+  MAE = test_mae,
+  MAPE = test_mape,
+  R_Squared = test_r_squared
+)
+
+final_test_results
+
+```
+
+
+
+## Actual versus Predicted Prices
+
+```{r actual-vs-predicted, fig.width=8, fig.height=6}
+
+prediction_results <- data.frame(
+  Actual = actual_prices,
+  Predicted = test_predictions
+)
+
+ggplot(prediction_results,
+       aes(x = Actual, y = Predicted)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    color = "red",
+    linetype = "dashed"
+  ) +
+  scale_x_log10(labels = scales::dollar) +
+  scale_y_log10(labels = scales::dollar) +
+  labs(
+    title = "Actual vs. Predicted Airbnb Prices",
+    subtitle = "Held-out test dataset",
+    x = "Actual Nightly Price",
+    y = "Predicted Nightly Price"
+  ) +
+  theme_minimal()
+
+```
+
+
+
+### Final Model Performance Findings
+
+The reduced log-price model was evaluated on 537 held-out Airbnb listings from previously unseen hosts. The model achieved an RMSE of $322.07, an MAE of $130.03, a MAPE of 46.08%, and an out-of-sample R-squared of 0.2761 on the original price scale.
+
+The actual-versus-predicted visualization demonstrates that the model captures general pricing patterns but struggles with listings at the extremes of the price distribution. Lower-priced listings tend to be overestimated, while higher-priced listings tend to be underestimated.
+
+These findings suggest that the model is more appropriate as an exploratory pricing benchmark and a tool for understanding pricing drivers than as a precise automated pricing system.
+
+
+
+## Final Model Coefficient Interpretation
+
+Because the dependent variable is the natural logarithm of nightly price, coefficients are transformed into percentage differences using 100 * (exp(beta) - 1).
+
+Heteroskedasticity-robust standard errors are used for statistical inference.
+
+```{r final-coefficient-interpretation}
+
+final_robust_results <- lmtest::coeftest(
+  final_model,
+  vcov. = sandwich::vcovHC(
+    final_model,
+    type = "HC3"
+  )
+)
+
+coefficient_table <- data.frame(
+  Variable = rownames(final_robust_results),
+  Coefficient = final_robust_results[, 1],
+  Robust_SE = final_robust_results[, 2],
+  P_Value = final_robust_results[, 4]
+)
+
+coefficient_table$Percentage_Effect <-
+  100 * (exp(coefficient_table$Coefficient) - 1)
+
+coefficient_table$Significant <-
+  ifelse(
+    coefficient_table$P_Value < 0.05,
+    "Yes",
+    "No"
+  )
+
+coefficient_table <- coefficient_table %>%
+  filter(Variable != "(Intercept)")
+
+coefficient_table %>%
+  mutate(
+    Coefficient = round(Coefficient, 4),
+    Robust_SE = round(Robust_SE, 4),
+    P_Value = signif(P_Value, 3),
+    Percentage_Effect = round(Percentage_Effect, 2)
+  ) %>%
+  knitr::kable()
+
+```
+
+
+
+## Key Pricing Drivers
+
+```{r key-pricing-drivers, fig.width=9, fig.height=5}
+
+key_drivers <- coefficient_table %>%
+  filter(
+    Variable %in% c(
+      "accommodates",
+      "bathroom_count",
+      "shared_bathroomYes",
+      "room_typeHotel room",
+      "room_typePrivate room",
+      "room_typeShared room"
+    )
+  ) %>%
+  mutate(
+    Feature = dplyr::recode(
+      Variable,
+      "accommodates" = "Additional guest capacity",
+      "bathroom_count" = "Additional bathroom",
+      "shared_bathroomYes" = "Shared bathroom",
+      "room_typeHotel room" = "Hotel room",
+      "room_typePrivate room" = "Private room",
+      "room_typeShared room" = "Shared room"
+    ),
+    Direction = ifelse(
+      Percentage_Effect > 0,
+      "Positive",
+      "Negative"
+    )
+  )
+
+ggplot(
+  key_drivers,
+  aes(
+    x = reorder(Feature, Percentage_Effect),
+    y = Percentage_Effect,
+    fill = Direction
+  )
+) +
+  geom_col(width = 0.65) +
+  geom_hline(yintercept = 0) +
+  geom_text(
+    aes(
+      label = paste0(round(Percentage_Effect, 1), "%"),
+      hjust = ifelse(Percentage_Effect > 0, -0.15, 1.15)
+    ),
+    size = 3.8
+  ) +
+  coord_flip() +
+  scale_fill_manual(
+    values = c(
+      "Positive" = "#287D8E",
+      "Negative" = "#C65D57"
+    )
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(x, "%"),
+    expand = expansion(mult = c(0.2, 0.2))
+  ) +
+  labs(
+    title = "Key Drivers of Airbnb Nightly Prices",
+    subtitle = "Estimated percentage differences, holding other factors constant",
+    x = NULL,
+    y = "Estimated percentage difference"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+```
+
+
+
+### Key Pricing Driver Findings
+
+The reduced log-price model identifies property capacity, bathroom availability, and room type as important factors associated with Airbnb nightly prices.
+
+Holding other characteristics constant, accommodating one additional guest is associated with a 7.9% higher price, while an additional bathroom is associated with a 17.1% higher price. Listings with shared bathrooms are associated with 28.6% lower prices than listings without shared bathrooms.
+
+Compared with entire homes or apartments, hotel rooms are associated with 18.8% higher prices, while private rooms and shared rooms are associated with 30.1% and 49.9% lower prices, respectively.
+
+These findings highlight the importance of property capacity and privacy when establishing competitive nightly prices. However, these estimates represent associations with conditional geometric mean prices rather than causal effects.
